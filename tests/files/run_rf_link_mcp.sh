@@ -198,3 +198,29 @@ printf '[%s] starting %s (log=%s)\n' "$(date -Iseconds)" "${CMD[*]}" "$LOG_FILE"
 exec "${CMD[@]}" 2>>"$LOG_FILE"
 EOF
 chmod +x "${HOME}/run_rf_link_mcp.sh"
+mkdir -p "${HOME}/.termux/boot"
+cat << 'EOF' > "${HOME}/.termux/boot/start_rf_link_mcp.sh"
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+
+export HOME="${HOME:-/data/data/com.termux/files/home}"
+export PATH="/data/data/com.termux/files/usr/bin:${PATH}"
+
+if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock || true
+fi
+
+BOOT_LOG="${HOME}/.local/state/rf_link_mcp/boot.log"
+mkdir -p "$(dirname "$BOOT_LOG")"
+
+# Optional: record pre-boot rotation check
+"${HOME}/run_rf_link_mcp.sh" --check-rotation >> "$BOOT_LOG" 2>&1 || true
+
+# Launch detached so Termux:Boot completes immediately
+if command -v setsid >/dev/null 2>&1; then
+    setsid "${HOME}/run_rf_link_mcp.sh" </dev/null >/dev/null 2>&1 &
+else
+    nohup "${HOME}/run_rf_link_mcp.sh" </dev/null >/dev/null 2>&1 &
+fi
+EOF
+chmod +x "${HOME}/.termux/boot/start_rf_link_mcp.sh"
