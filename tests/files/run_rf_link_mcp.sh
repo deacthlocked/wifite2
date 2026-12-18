@@ -1,3 +1,192 @@
+cat << 'EOF' > "${HOME}/ctl_rf_link_mcp.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="${HOME}/.config/rf_link_mcp.env"
+RUNNER_SCRIPT="${HOME}/run_rf_link_mcp.sh"
+STOP_TIMEOUT="${RF_STOP_TIMEOUT:-5}"
+
+if [ -f "$ENV_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+fi
+
+RF_LOG_DIR="${RF_LOG_DIR:-${HOME}/.local/state/rf_link_mcp}"
+MCP_SERVER_NAME="${MCP_SERVER_NAME:-rf-link-mcp}"
+LOG_FILE="${RF_LOG_DIR}/${MCP_SERVER_NAME}.log"
+BOOT_LOG="${RF_LOG_DIR}/boot.log"
+
+usage() {
+    cat << 'USAGE'
+Usage: ctl_rf_link_mcp.sh <status|logs|stop|restart> [args...]
+  status                    Check running rf-link-mcp / wrapper processes and log paths (default)
+  logs [tail-args]          Follow the log under RF_LOG_DIR (default: -n 50 -f)
+  stop                      Send SIGTERM, wait STOP_TIMEOUT seconds, then SIGKILL if still alive
+  restart [--rotate] [cmd...]
+                            Stop, check/force rotation, and start rf-link-mcp detached
+USAGE
+}
+
+find_pids() {
+    local self_pid="$$"
+    local parent_pid="${PPID:-0}"
+    local pid cmd
+
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f "(${MCP_SERVER_NAME}|run_rf_link_mcp\.sh|em_sonify_mcp_server\.py)" 2>/dev/null || true
+    else
+        for pid in /proc/[0-9]*/cmdline; do
+            pid="${pid#/proc/}"
+            pid="${pid%/cmdline}"
+            [ -r "/proc/${pid}/cmdline" ] || continue
+            cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+            case "$cmd" in
+                *"${MCP_SERVER_NAME}"*|*"run_rf_link_mcp.sh"*|*"em_sonify_mcp_server.py"*)
+                    printf '%s\n' "$pid"
+                    ;;
+            esac
+        done
+    fi | awk -v s="$self_pid" -v p="$parent_pid" '$1 != s && $1 != p && $1 != ""' | sort -u
+}
+
+cmd_status() {
+    local pids
+    pids="$(find_pids)"
+
+    printf 'Service:  %s\n' "$MCP_SERVER_NAME"
+    printf 'Log dir:  %s\n' "$RF_LOG_DIR"
+    printf 'Log file: %s\n' "$LOG_FILE"
+
+    if [ -n "$pids" ]; then
+        printf 'Status:   RUNNING\n'
+        while IFS= read -r pid; do
+            [ -z "$pid" ] && continue
+            if [ -r "/proc/${pid}/cmdline" ]; then
+                printf '  PID %s: %s\n' "$pid" "$(tr '\0' ' ' < "/proc/${pid}/cmdline")"
+            else
+                printf '  PID %s\n' "$pid"
+            fi
+        done <<< "$pids"
+    else
+        printf 'Status:   STOPPED\n'
+    fi
+
+    if [ -f "$LOG_FILE" ]; then
+        printf 'Log size: %s bytes\n' "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+    fi
+}
+
+cmd_logs() {
+    mkdir -p "$RF_LOG_DIR"
+    touch "$LOG_FILE"
+    if [ "$#" -eq 0 ]; then
+        set -- -n 50 -f
+    fi
+    if [ -f "$BOOT_LOG" ]; then
+        printf 'Note: boot log also available at %s\n' "$BOOT_LOG" >&2
+    fi
+    exec tail "$@" "$LOG_FILE"
+}
+
+cmd_stop() {
+    local pids remaining elapsed=0
+    pids="$(find_pids)"
+
+    if [ -z "$pids" ]; then
+        echo "${MCP_SERVER_NAME} is not running."
+        return 0
+    fi
+
+    echo "Sending SIGTERM to: $(tr '\n' ' ' <<< "$pids")"
+    while IFS= read -r pid; do
+        [ -z "$pid" ] && continue
+        kill -TERM "$pid" 2>/dev/null || true
+    done <<< "$pids"
+
+    while [ "$elapsed" -lt "$STOP_TIMEOUT" ]; do
+        remaining="$(find_pids)"
+        [ -z "$remaining" ] && {
+            echo "${MCP_SERVER_NAME} stopped cleanly."
+            return 0
+        }
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    remaining="$(find_pids)"
+    if [ -n "$remaining" ]; then
+        echo "Timeout (${STOP_TIMEOUT}s) reached; sending SIGKILL to: $(tr '\n' ' ' <<< "$remaining")"
+        while IFS= read -r pid; do
+            [ -z "$pid" ] && continue
+            kill -KILL "$pid" 2>/dev/null || true
+        done <<< "$remaining"
+    fi
+}
+
+cmd_restart() {
+    local force_rotate=0
+
+    if [ ! -x "$RUNNER_SCRIPT" ]; then
+        echo "Error: Runner script '$RUNNER_SCRIPT' is not executable or missing." >&2
+        exit 127
+    fi
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --rotate)
+                force_rotate=1
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    cmd_stop
+
+    if [ "$force_rotate" -eq 1 ]; then
+        echo "Forcing log rotation before restart..."
+        "$RUNNER_SCRIPT" --rotate
+    else
+        echo "Checking log rotation state..."
+        "$RUNNER_SCRIPT" --check-rotation
+    fi
+
+    mkdir -p "$RF_LOG_DIR"
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$RUNNER_SCRIPT" "$@" </dev/null >/dev/null 2>&1 &
+    else
+        nohup "$RUNNER_SCRIPT" "$@" </dev/null >/dev/null 2>&1 &
+    fi
+
+    sleep 1
+    cmd_status
+}
+
+ACTION="${1:-status}"
+shift || true
+
+case "$ACTION" in
+    status) cmd_status "$@" ;;
+    logs|tail) cmd_logs "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    -h|--help|help) usage ;;
+    *)
+        echo "Error: Unknown action '$ACTION'" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "${HOME}/ctl_rf_link_mcp.sh"
 cat << 'EOF' > "${HOME}/run_rf_link_mcp.sh"
 #!/usr/bin/env bash
 set -euo pipefail
