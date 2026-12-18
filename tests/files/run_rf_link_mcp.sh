@@ -1,6 +1,112 @@
 cat << 'EOF' > "${HOME}/run_rf_link_mcp.sh"
 #!/usr/bin/env bash
 set -euo pipefail
+
+ENV_FILE="${HOME}/.config/rf_link_mcp.env"
+KEEP_LOGS="${RF_LOG_KEEP:-5}"
+MAX_LOG_BYTES="${RF_LOG_MAX_BYTES:-1048576}"
+CHECK_ROTATION=0
+FORCE_ROTATE=0
+ROTATE_ONLY=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check-rotation)
+            CHECK_ROTATION=1
+            shift
+            ;;
+        --rotate)
+            FORCE_ROTATE=1
+            ROTATE_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            cat << 'USAGE'
+Usage: run_rf_link_mcp.sh [--check-rotation|--rotate] [command [args...]]
+  --check-rotation   Inspect current log size and which archives would rotate/prune without modifying files.
+  --rotate           Force immediate rotation and pruning of the current log, then exit.
+USAGE
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "Error: Unknown option '$1'" >&2
+            exit 1
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ -f "$ENV_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+fi
+
+RF_LOG_DIR="${RF_LOG_DIR:-${HOME}/.local/state/rf_link_mcp}"
+MCP_SERVER_NAME="${MCP_SERVER_NAME:-rf-link-mcp}"
+LOG_FILE="${RF_LOG_DIR}/${MCP_SERVER_NAME}.log"
+
+mkdir -p "$RF_LOG_DIR"
+
+rotate_logs() {
+    local current="$1"
+    local keep="$2"
+    local max_bytes="$3"
+    local mode="$4" # dry_run | auto | force
+
+    if [ "$keep" -lt 1 ]; then
+        keep=1
+    fi
+
+    local size=0
+    if [ -f "$current" ]; then
+        size="$(wc -c < "$current" 2>/dev/null || echo 0)"
+    fi
+
+    local will_rotate=0
+    if [ -f "$current" ] && [ "$size" -gt 0 ]; then
+        if [ "$mode" = "force" ] || [ "$size" -ge "$max_bytes" ]; then
+            will_rotate=1
+        fi
+    fi
+
+    mapfile -t archives < <(ls -1t "${current}".* 2>/dev/null || true)
+
+    local prune_list=()
+    if [ "${#archives[@]}" -gt "$keep" ]; then
+        prune_list=("${archives[@]:$keep}")
+    fi
+
+    if [ "$mode" = "dry_run" ]; then
+        printf 'Log file:      %s\n' "$current"
+        printf 'Current size:  %s bytes (threshold: %s bytes, keep: %s)\n' "$size" "$max_bytes" "$keep"
+        if [ "$will_rotate" -eq 1 ]; then
+            printf 'Action:        WOULD ROTATE -> %s.<timestamp>\n' "$current"
+        else
+            printf 'Action:        NO ROTATION NEEDED\n'
+        fi
+        printf 'Archives (%d): %s\n' "${#archives[@]}" "${archives[*]:-<none>}"
+        if [ "${#prune_list[@]}" -gt 0 ]; then
+            printf 'Would prune:   %s\n' "${prune_list[*]}"
+        else
+            printf 'Would prune:   <none>\n'
+        fi
+        return 0
+    fi
+
+    if [ "$will_rotate" -eq 1 ]; then
+        local stamp archive_path
+        stamp="$(date '+%Y%m%dT%H
+cat << 'EOF' > "${HOME}/run_rf_link_mcp.sh"
+#!/usr/bin/env bash
+set -euo pipefail
 cat << 'EOF' > "${HOME}/ctl_rf_link_mcp.sh"
 #!/usr/bin/env bash
 set -euo pipefail
